@@ -4,6 +4,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::types::chrono::Utc;
 use sqlx::{Error, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use std::env;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 use tracing::debug;
@@ -31,6 +32,26 @@ pub struct Tag {
   pub Name: String,
 }
 
+/// Where the files of a track are, from `djmdContent`.
+#[derive(Debug, sqlx::FromRow)]
+pub struct TrackFiles {
+  pub ID: String,
+  pub Title: Option<String>,
+  pub FolderPath: Option<String>,
+  pub AnalysisDataPath: Option<String>,
+}
+
+impl TrackFiles {
+  /// Path of the `ANLZ0000.DAT` file, or `None` when rekordbox has not analysed the track.
+  ///
+  /// The database stores it relative to the `share` directory next to `master.db`, but with a
+  /// leading slash.
+  pub fn analysis_path(&self, share_dir: &Path) -> Option<PathBuf> {
+    let path = self.AnalysisDataPath.as_deref()?.trim_start_matches('/');
+    (!path.is_empty()).then(|| share_dir.join(path))
+  }
+}
+
 #[derive(Clone)]
 pub struct Database {
   pool: SqlitePool,
@@ -38,15 +59,28 @@ pub struct Database {
 
 impl Database {
   pub async fn connect(url: &str) -> anyhow::Result<Self> {
+    let options = SqliteConnectOptions::from_str(url)?
+      .journal_mode(SqliteJournalMode::Wal)
+      .synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
+    Self::connect_with(options).await
+  }
+
+  /// Every attempt to change the database fails, so this is safe for rekordbox's own `master.db`.
+  pub async fn connect_read_only(path: &Path) -> anyhow::Result<Self> {
+    let options = SqliteConnectOptions::new()
+      .filename(path)
+      .read_only(true);
+    Self::connect_with(options).await
+  }
+
+  async fn connect_with(options: SqliteConnectOptions) -> anyhow::Result<Self> {
     dotenv().ok();
 
     let cipher_key = env::var("SQLCIPHER_KEY").expect("SQLCIPHER_KEY must be set");
     let quoted_key = format!("'{}'", cipher_key);
-    let options = SqliteConnectOptions::from_str(url)?
+    let options = options
       .pragma("key", quoted_key)
       .pragma("cipher_compatibility", "4")
-      .journal_mode(SqliteJournalMode::Wal)
-      .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
       .busy_timeout(Duration::from_secs(10));
 
     let pool: SqlitePool = SqlitePoolOptions::new()
@@ -68,6 +102,20 @@ impl Database {
     sqlx::query_as::<_, Content>("SELECT * FROM djmdContent WHERE FileNameL like $1")
       .bind(format!("%[{}]%", id))
       .fetch_one(&self.pool).await
+  }
+
+  /// Finds tracks with the text in their title or file name, ignoring the case of ASCII letters.
+  pub async fn find_files(&self, text: &str) -> Result<Vec<TrackFiles>, Error> {
+    // Unlike LIKE, INSTR has no wildcards, and file names often contain underscores.
+    let sql = r#"
+      SELECT ID, Title, FolderPath, AnalysisDataPath FROM djmdContent
+      WHERE COALESCE(rb_local_deleted, 0) = 0
+        AND (INSTR(LOWER(Title), LOWER($1)) > 0 OR INSTR(LOWER(FileNameL), LOWER($1)) > 0)
+      ORDER BY FolderPath
+    "#;
+    sqlx::query_as::<_, TrackFiles>(sql)
+      .bind(text)
+      .fetch_all(&self.pool).await
   }
 
   pub async fn playlist_top(&self, name: &str) -> Result<Playlist, Error> {
@@ -389,6 +437,52 @@ mod tests {
   async fn test_find_content() {
     let (_database, content) = database_content().await;
     assert_eq!(content.ID, "43970339");
+  }
+
+  async fn read_only() -> Database {
+    Database::connect_read_only(Path::new("encrypted.db")).await.unwrap()
+  }
+
+  #[tokio::test]
+  async fn test_lookup_find_files() {
+    let tracks = read_only().await.find_files("[918205852]").await.unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].ID, "43970339");
+    assert!(tracks[0].FolderPath.as_ref().unwrap().contains("[918205852]"));
+
+    let path = tracks[0].analysis_path(Path::new("/share")).unwrap();
+    assert!(path.starts_with("/share/PIONEER/USBANLZ"));
+    assert!(path.ends_with("ANLZ0000.DAT"));
+  }
+
+  #[tokio::test]
+  async fn test_lookup_ignores_case_and_wildcards() {
+    let database = read_only().await;
+    let upper = database.find_files("FRICTION").await.unwrap();
+    let lower = database.find_files("friction").await.unwrap();
+    assert_eq!(upper.len(), lower.len());
+    assert!(database.find_files("[91820585_]").await.unwrap().is_empty());
+  }
+
+  #[tokio::test]
+  async fn test_lookup_cannot_write() {
+    let database = read_only().await;
+    let content = database.content("918205852").await.unwrap();
+    let rating = content.Rating as u8;
+    let error = database.rate_content(&content, rating).await.unwrap_err();
+    assert!(error.to_string().contains("readonly"), "{error}");
+  }
+
+  #[test]
+  fn test_lookup_without_analysis() {
+    let track = |path: Option<&str>| TrackFiles {
+      ID: "1".into(),
+      Title: None,
+      FolderPath: None,
+      AnalysisDataPath: path.map(Into::into),
+    };
+    assert_eq!(track(None).analysis_path(Path::new("/share")), None);
+    assert_eq!(track(Some("")).analysis_path(Path::new("/share")), None);
   }
 
   #[tokio::test]
