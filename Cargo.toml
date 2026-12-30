@@ -2,6 +2,7 @@
 name = "rbsqlx"
 version = "0.1.0"
 edition = "2024"
+default-run = "rbsqlx"
 
 [dependencies]
 libsqlite3-sys = { version = "*", features = ["bundled-sqlcipher"] }
