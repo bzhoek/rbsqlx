@@ -2,8 +2,9 @@
 
 ## Find the files of a track
 
-Prints the audio file and `ANLZ0000.DAT` of every track with the text in its title or file name,
-separated by a tab. Opens the database read-only. Run it from this directory, so it finds `.env`.
+Prints the audio file and the folder with the `ANLZ0000` analysis files of every track with the text
+in its title or file name, each on its own line, with a blank line between tracks. Opens the
+database read-only. Run it from this directory, so it finds `.env`.
 
 ```
 cargo run --bin lookup -- ~/Library/Pioneer/rekordbox/master.db friction
